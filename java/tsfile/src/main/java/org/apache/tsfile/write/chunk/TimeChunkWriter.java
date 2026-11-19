@@ -272,8 +272,11 @@ public class TimeChunkWriter {
     sealCurrentPage();
     writeAllPagesOfChunkToTsFile(tsfileWriter);
 
-    // reinit this chunk writer
+    // reinit this chunk writer so that a recycled writer behaves like a fresh one: reset the page
+    // size check heuristic (and SDT last point), otherwise the first page of the next chunk could
+    // be sized differently.
     pageBuffer.reset();
+    this.valueCountInOnePageForNextCheck = MINIMUM_RECORD_COUNT_FOR_CHECK;
     numOfPages = 0;
     sizeWithoutStatistic = 0;
     firstPageStatistics = null;
