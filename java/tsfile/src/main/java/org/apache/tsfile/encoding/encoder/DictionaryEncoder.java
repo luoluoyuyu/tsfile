@@ -30,7 +30,7 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -46,15 +46,23 @@ import java.util.List;
 public class DictionaryEncoder extends Encoder {
   private static final Logger logger = LoggerFactory.getLogger(DictionaryEncoder.class);
 
-  private HashMap<Binary, Integer> entryIndex;
-  private List<Binary> indexEntry;
-  private IntRleEncoder valuesEncoder;
+  private static final int INITIAL_CAPACITY = 64;
+
+  // Open addressing map from value to index. It avoids the HashMap node and Integer allocations
+  // that dominated the dictionary encoder's allocation when every value is a new key.
+  private Binary[] keys;
+  private int[] keyIndexes;
+  private int size;
+
+  private final List<Binary> indexEntry;
+  private final IntRleEncoder valuesEncoder;
   private long mapSize;
 
   public DictionaryEncoder() {
     super(TSEncoding.DICTIONARY);
 
-    entryIndex = new HashMap<>();
+    keys = new Binary[INITIAL_CAPACITY];
+    keyIndexes = new int[INITIAL_CAPACITY];
     indexEntry = new ArrayList<>();
     valuesEncoder = new IntRleEncoder();
     mapSize = 0;
@@ -62,17 +70,59 @@ public class DictionaryEncoder extends Encoder {
 
   @Override
   public void encode(Binary value, ByteArrayOutputStream out) {
-    // Avoid computeIfAbsent: its capturing lambda is allocated on every call, which shows up as
-    // one of the largest allocation sites when encoding a TEXT column.
-    Integer i = entryIndex.get(value);
-    if (i == null) {
+    int slot = findSlot(value);
+    int index;
+    if (slot < 0) {
+      slot = ~slot;
+      index = size;
+      keys[slot] = value;
+      keyIndexes[slot] = index;
       indexEntry.add(value);
       mapSize += value.getLength();
-      // The index must be the size before inserting, matching the original 0-based indexes.
-      i = entryIndex.size();
-      entryIndex.put(value, i);
+      size++;
+      if (size * 4 >= keys.length * 3) {
+        rehash();
+      }
+    } else {
+      index = keyIndexes[slot];
     }
-    valuesEncoder.encode(i, out);
+    valuesEncoder.encode(index, out);
+  }
+
+  /** Returns the slot of {@code value}, or {@code ~insertionSlot} when it is absent. */
+  private int findSlot(Binary value) {
+    int hash = value.hashCode();
+    hash ^= (hash >>> 16);
+    int mask = keys.length - 1;
+    int slot = hash & mask;
+    while (true) {
+      Binary key = keys[slot];
+      if (key == null) {
+        return ~slot;
+      }
+      if (key.equals(value)) {
+        return slot;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  private void rehash() {
+    Binary[] oldKeys = keys;
+    int[] oldIndexes = keyIndexes;
+    keys = new Binary[oldKeys.length << 1];
+    keyIndexes = new int[keys.length];
+    for (int i = 0; i < oldKeys.length; i++) {
+      Binary key = oldKeys[i];
+      if (key != null) {
+        int slot = findSlot(key);
+        if (slot < 0) {
+          slot = ~slot;
+        }
+        keys[slot] = key;
+        keyIndexes[slot] = oldIndexes[i];
+      }
+    }
   }
 
   @Override
@@ -111,7 +161,10 @@ public class DictionaryEncoder extends Encoder {
   }
 
   private void reset() {
-    entryIndex.clear();
+    if (size > 0) {
+      Arrays.fill(keys, null);
+    }
+    size = 0;
     indexEntry.clear();
     valuesEncoder.reset();
     mapSize = 0;

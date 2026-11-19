@@ -256,6 +256,17 @@ public class PageWriter {
   /** write the page header and data into the PageWriter's output stream. */
   public int writePageHeaderAndDataIntoBuff(PublicBAOS pageBuffer, boolean first, int pageIndex)
       throws IOException {
+    return writePageHeaderAndDataIntoBuff(pageBuffer, first, pageIndex, false);
+  }
+
+  /**
+   * @param includeFirstPageStatistics when {@code first} is true, serialize the first page
+   *     statistics after the page header. Multi-page chunks need them; writing them up front avoids
+   *     copying the whole chunk buffer when the second page arrives.
+   */
+  public int writePageHeaderAndDataIntoBuff(
+      PublicBAOS pageBuffer, boolean first, int pageIndex, boolean includeFirstPageStatistics)
+      throws IOException {
     if (statistics.getCount() == 0) {
       return 0;
     }
@@ -280,6 +291,9 @@ public class PageWriter {
           ReadWriteForEncodingUtils.writeUnsignedVarInt(uncompressedSize, pageBuffer);
       sizeWithoutStatistic +=
           ReadWriteForEncodingUtils.writeUnsignedVarInt(pageBodySize, pageBuffer);
+      if (includeFirstPageStatistics) {
+        statistics.serialize(pageBuffer);
+      }
     } else {
       ReadWriteForEncodingUtils.writeUnsignedVarInt(uncompressedSize, pageBuffer);
       ReadWriteForEncodingUtils.writeUnsignedVarInt(pageBodySize, pageBuffer);

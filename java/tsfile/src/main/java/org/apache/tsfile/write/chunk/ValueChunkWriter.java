@@ -69,6 +69,11 @@ public class ValueChunkWriter {
   /** Expected number of pages of the next chunk, used to size the chunk buffer once. */
   private int expectedPageCount;
 
+  /** True when the first page statistics were written up front (multi-page chunk). */
+  private boolean firstPageStatisticsWritten;
+
+  private int firstPageStatisticsSize;
+
   private int numOfPages;
 
   /** write data into current page */
@@ -208,7 +213,7 @@ public class ValueChunkWriter {
   }
 
   public void writeEmptyPageToPageBuffer() throws IOException {
-    if (numOfPages == 1 && firstPageStatistics != null) {
+    if (!firstPageStatisticsWritten && numOfPages == 1 && firstPageStatistics != null) {
       // if the first page is not an empty page
       byte[] b = pageBuffer.toByteArray();
       pageBuffer.reset();
@@ -224,14 +229,23 @@ public class ValueChunkWriter {
   public void writePageToPageBuffer() {
     try {
       if (numOfPages == 0) {
+        boolean includeFirstPageStatistics = expectedPageCount > 1;
         if (pageWriter.getStatistics().getCount() != 0) {
           // record the firstPageStatistics if it is not empty page
           this.firstPageStatistics = pageWriter.getStatistics();
+          this.firstPageStatisticsSize =
+              includeFirstPageStatistics ? firstPageStatistics.getSerializedSize() : 0;
         }
         this.sizeWithoutStatistic =
-            pageWriter.writePageHeaderAndDataIntoBuff(pageBuffer, true, numOfPages);
+            pageWriter.writePageHeaderAndDataIntoBuff(
+                pageBuffer, true, numOfPages, includeFirstPageStatistics);
+        this.firstPageStatisticsWritten = includeFirstPageStatistics && firstPageStatisticsSize > 0;
+        if (firstPageStatisticsWritten) {
+          this.firstPageStatistics = null;
+        }
       } else if (numOfPages == 1) { // put the firstPageStatistics into pageBuffer
-        if (firstPageStatistics != null) { // Consider previous page is an empty page
+        if (!firstPageStatisticsWritten && firstPageStatistics != null) {
+          // Fallback when the chunk turned out to have a second page but no page count was known.
           byte[] b = pageBuffer.toByteArray();
           pageBuffer.reset();
           pageBuffer.write(b, 0, this.sizeWithoutStatistic);
@@ -328,12 +342,15 @@ public class ValueChunkWriter {
       TsFileIOWriter tsfileWriter, Function<String, String> measurementNameRemapper)
       throws IOException {
     sealCurrentPage();
+    compactPreWrittenFirstPageStatistics();
     writeAllPagesOfChunkToTsFile(tsfileWriter, measurementNameRemapper);
 
     // reinit this chunk writer so that a recycled writer behaves like a fresh one: reset the page
     // size check heuristic (and SDT last point), otherwise the first page of the next chunk could
     // be sized differently.
     pageBuffer.reset();
+    firstPageStatisticsWritten = false;
+    firstPageStatisticsSize = 0;
     this.valueCountInOnePageForNextCheck = MINIMUM_RECORD_COUNT_FOR_CHECK;
     numOfPages = 0;
     sizeWithoutStatistic = 0;
@@ -416,6 +433,24 @@ public class ValueChunkWriter {
 
   public void setExpectedPageCount(int expectedPageCount) {
     this.expectedPageCount = expectedPageCount;
+  }
+
+  /**
+   * Removes the first page statistics that were written up front when the chunk ends up with a
+   * single page. Shifts the page data in place, so no new array is allocated.
+   */
+  private void compactPreWrittenFirstPageStatistics() {
+    if (!firstPageStatisticsWritten || numOfPages != 1) {
+      return;
+    }
+    byte[] buffer = pageBuffer.getBuf();
+    int dataStart = sizeWithoutStatistic + firstPageStatisticsSize;
+    int tail = pageBuffer.size() - dataStart;
+    if (tail > 0) {
+      System.arraycopy(buffer, dataStart, buffer, sizeWithoutStatistic, tail);
+    }
+    pageBuffer.truncate(sizeWithoutStatistic + tail);
+    firstPageStatisticsWritten = false;
   }
 
   private void growPageBufferAfterFirstPage() {
