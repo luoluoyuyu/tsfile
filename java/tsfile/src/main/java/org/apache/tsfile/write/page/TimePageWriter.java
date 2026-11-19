@@ -49,6 +49,10 @@ public class TimePageWriter {
   private Encoder timeEncoder;
   private final PublicBAOS timeOut;
 
+  // Reused across the pages of a chunk so that encoding and compression do not allocate the page
+  // body buffers for every page.
+  private final PageBodyBuffer pageBodyBuffer = new PageBodyBuffer();
+
   /**
    * statistic of current page. It will be reset after calling {@code
    * writePageHeaderAndDataIntoBuff()}
@@ -107,6 +111,16 @@ public class TimePageWriter {
     return buffer;
   }
 
+  /** Same as {@link #getUncompressedBytes()} but reuses the writer's scratch buffer. */
+  private ByteBuffer getUncompressedBytesForWriting() throws IOException {
+    prepareEndWriteOnePage();
+    int timeSize = timeOut.size();
+    ByteBuffer buffer = pageBodyBuffer.uncompressed(timeSize);
+    buffer.put(timeOut.getBuf(), 0, timeSize);
+    buffer.flip();
+    return buffer;
+  }
+
   /** write the page header and data into the PageWriter's output stream. */
   public int writePageHeaderAndDataIntoBuff(PublicBAOS pageBuffer, boolean first)
       throws IOException {
@@ -120,11 +134,17 @@ public class TimePageWriter {
       return 0;
     }
 
-    ByteBuffer pageData = getUncompressedBytes();
+    ByteBuffer pageData = getUncompressedBytesForWriting();
     int uncompressedSize = pageData.remaining();
     ByteBuffer pageBody =
         PageBodyEncoder.encode(
-            pageData, uncompressedSize, compressor, encryptParam, pageIndex, chunkOrdinal);
+            pageData,
+            uncompressedSize,
+            compressor,
+            encryptParam,
+            pageIndex,
+            chunkOrdinal,
+            pageBodyBuffer);
     int pageBodySize = pageBody.remaining();
 
     // write the page header to IOWriter

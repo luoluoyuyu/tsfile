@@ -64,6 +64,10 @@ public class ValuePageWriter {
 
   private final PublicBAOS bitmapOut;
 
+  // Reused across the pages of a chunk so that encoding and compression do not allocate the page
+  // body buffers for every page.
+  private final PageBodyBuffer pageBodyBuffer = new PageBodyBuffer();
+
   private static final int MASK = 1 << 7;
 
   private static final byte[] NULL_BITMAP_BATCH = new byte[1024];
@@ -394,6 +398,19 @@ public class ValuePageWriter {
     return buffer;
   }
 
+  /** Same as {@link #getUncompressedBytes()} but reuses the writer's scratch buffer. */
+  private ByteBuffer getUncompressedBytesForWriting() throws IOException {
+    prepareEndWriteOnePage();
+    int bitmapSize = bitmapOut.size();
+    int valueSize = valueOut.size();
+    ByteBuffer buffer = pageBodyBuffer.uncompressed(Integer.BYTES + bitmapSize + valueSize);
+    buffer.putInt(size);
+    buffer.put(bitmapOut.getBuf(), 0, bitmapSize);
+    buffer.put(valueOut.getBuf(), 0, valueSize);
+    buffer.flip();
+    return buffer;
+  }
+
   public int writeEmptyPageIntoBuff(PublicBAOS pageBuffer) {
     return ReadWriteForEncodingUtils.writeUnsignedVarInt(0, pageBuffer);
   }
@@ -414,11 +431,17 @@ public class ValuePageWriter {
       return writeEmptyPageIntoBuff(pageBuffer);
     }
 
-    ByteBuffer pageData = getUncompressedBytes();
+    ByteBuffer pageData = getUncompressedBytesForWriting();
     int uncompressedSize = pageData.remaining();
     ByteBuffer pageBody =
         PageBodyEncoder.encode(
-            pageData, uncompressedSize, compressor, encryptParam, pageIndex, chunkOrdinal);
+            pageData,
+            uncompressedSize,
+            compressor,
+            encryptParam,
+            pageIndex,
+            chunkOrdinal,
+            pageBodyBuffer);
     int pageBodySize = pageBody.remaining();
 
     // write the page header to IOWriter
