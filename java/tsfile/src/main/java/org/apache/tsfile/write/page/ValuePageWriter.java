@@ -18,6 +18,7 @@
  */
 package org.apache.tsfile.write.page;
 
+import org.apache.tsfile.common.conf.TSFileDescriptor;
 import org.apache.tsfile.compress.ICompressor;
 import org.apache.tsfile.encoding.encoder.Encoder;
 import org.apache.tsfile.encrypt.EncryptParameter;
@@ -73,10 +74,10 @@ public class ValuePageWriter {
   private static final byte[] NULL_BITMAP_BATCH = new byte[1024];
 
   public ValuePageWriter(Encoder valueEncoder, ICompressor compressor, TSDataType dataType) {
-    this.valueOut = new PublicBAOS();
+    this.valueOut = new PublicBAOS(valueBufferCapacity());
     this.bitmap = 0;
     this.size = 0;
-    this.bitmapOut = new PublicBAOS();
+    this.bitmapOut = new PublicBAOS(bitmapBufferCapacity());
     this.valueEncoder = valueEncoder;
     this.statistics = Statistics.getStatsByType(dataType);
     this.compressor = compressor;
@@ -88,14 +89,23 @@ public class ValuePageWriter {
       ICompressor compressor,
       TSDataType dataType,
       EncryptParameter encryptParam) {
-    this.valueOut = new PublicBAOS();
+    this.valueOut = new PublicBAOS(valueBufferCapacity());
     this.bitmap = 0;
     this.size = 0;
-    this.bitmapOut = new PublicBAOS();
+    this.bitmapOut = new PublicBAOS(bitmapBufferCapacity());
     this.valueEncoder = valueEncoder;
     this.statistics = Statistics.getStatsByType(dataType);
     this.compressor = compressor;
     this.encryptParam = encryptParam;
+  }
+
+  private static int valueBufferCapacity() {
+    return Math.max(1024, TSFileDescriptor.getInstance().getConfig().getPageSizeInByte());
+  }
+
+  private static int bitmapBufferCapacity() {
+    return Math.max(
+        16, TSFileDescriptor.getInstance().getConfig().getMaxNumberOfPointsInPage() / 8 + 8);
   }
 
   /** write a time value pair into encoder */

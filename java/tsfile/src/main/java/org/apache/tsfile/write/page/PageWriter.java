@@ -18,6 +18,7 @@
  */
 package org.apache.tsfile.write.page;
 
+import org.apache.tsfile.common.conf.TSFileDescriptor;
 import org.apache.tsfile.compress.ICompressor;
 import org.apache.tsfile.encoding.encoder.Encoder;
 import org.apache.tsfile.encrypt.EncryptParameter;
@@ -78,8 +79,8 @@ public class PageWriter {
   }
 
   private PageWriter(Encoder timeEncoder, Encoder valueEncoder) {
-    this.timeOut = new PublicBAOS();
-    this.valueOut = new PublicBAOS();
+    this.timeOut = new PublicBAOS(bufferCapacity());
+    this.valueOut = new PublicBAOS(bufferCapacity());
     this.timeEncoder = timeEncoder;
     this.valueEncoder = valueEncoder;
     this.encryptParam = EncryptUtils.getEncryptParameter();
@@ -96,11 +97,16 @@ public class PageWriter {
   }
 
   private PageWriter(Encoder timeEncoder, Encoder valueEncoder, EncryptParameter encryptParam) {
-    this.timeOut = new PublicBAOS();
-    this.valueOut = new PublicBAOS();
+    this.timeOut = new PublicBAOS(bufferCapacity());
+    this.valueOut = new PublicBAOS(bufferCapacity());
     this.timeEncoder = timeEncoder;
     this.valueEncoder = valueEncoder;
     this.encryptParam = encryptParam;
+  }
+
+  /** Initial capacity for the time and value buffers; avoids repeated growth for the first page. */
+  private static int bufferCapacity() {
+    return Math.max(1024, TSFileDescriptor.getInstance().getConfig().getPageSizeInByte() / 2);
   }
 
   /** write a time value pair into encoder */

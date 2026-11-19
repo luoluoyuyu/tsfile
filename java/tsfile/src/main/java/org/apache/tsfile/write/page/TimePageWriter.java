@@ -18,6 +18,7 @@
  */
 package org.apache.tsfile.write.page;
 
+import org.apache.tsfile.common.conf.TSFileDescriptor;
 import org.apache.tsfile.compress.ICompressor;
 import org.apache.tsfile.encoding.encoder.Encoder;
 import org.apache.tsfile.encrypt.EncryptParameter;
@@ -60,7 +61,7 @@ public class TimePageWriter {
   private TimeStatistics statistics;
 
   public TimePageWriter(Encoder timeEncoder, ICompressor compressor) {
-    this.timeOut = new PublicBAOS();
+    this.timeOut = new PublicBAOS(timeBufferCapacity());
     this.timeEncoder = timeEncoder;
     this.statistics = new TimeStatistics();
     this.compressor = compressor;
@@ -69,11 +70,16 @@ public class TimePageWriter {
 
   public TimePageWriter(
       Encoder timeEncoder, ICompressor compressor, EncryptParameter encryptParam) {
-    this.timeOut = new PublicBAOS();
+    this.timeOut = new PublicBAOS(timeBufferCapacity());
     this.timeEncoder = timeEncoder;
     this.statistics = new TimeStatistics();
     this.compressor = compressor;
     this.encryptParam = encryptParam;
+  }
+
+  private static int timeBufferCapacity() {
+    return Math.max(
+        1024, TSFileDescriptor.getInstance().getConfig().getMaxNumberOfPointsInPage() * 2);
   }
 
   /** write a time into encoder */

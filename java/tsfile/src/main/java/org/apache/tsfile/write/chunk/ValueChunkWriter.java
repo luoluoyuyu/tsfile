@@ -64,7 +64,10 @@ public class ValueChunkWriter {
   private long chunkOrdinal = -1;
 
   /** all pages of this chunk. */
-  private final PublicBAOS pageBuffer;
+  private PublicBAOS pageBuffer;
+
+  /** Expected number of pages of the next chunk, used to size the chunk buffer once. */
+  private int expectedPageCount;
 
   private int numOfPages;
 
@@ -241,6 +244,9 @@ public class ValueChunkWriter {
         pageWriter.writePageHeaderAndDataIntoBuff(pageBuffer, false, numOfPages);
       }
 
+      if (numOfPages == 0) {
+        growPageBufferAfterFirstPage();
+      }
       // update statistics of this chunk
       numOfPages++;
       this.statistics.mergeStatistics(pageWriter.getStatistics());
@@ -406,6 +412,22 @@ public class ValueChunkWriter {
 
   public void clearPageWriter() {
     pageWriter = null;
+  }
+
+  public void setExpectedPageCount(int expectedPageCount) {
+    this.expectedPageCount = expectedPageCount;
+  }
+
+  private void growPageBufferAfterFirstPage() {
+    if (expectedPageCount <= 1 || pageBuffer.size() == 0) {
+      return;
+    }
+    long capacity = (long) pageBuffer.size() * expectedPageCount;
+    if (capacity > pageBuffer.getBuf().length && capacity < Integer.MAX_VALUE) {
+      PublicBAOS grown = new PublicBAOS((int) capacity);
+      grown.write(pageBuffer.getBuf(), 0, pageBuffer.size());
+      pageBuffer = grown;
+    }
   }
 
   public int getNumOfPages() {

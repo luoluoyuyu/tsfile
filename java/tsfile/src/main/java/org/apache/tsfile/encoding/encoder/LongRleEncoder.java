@@ -33,17 +33,33 @@ public class LongRleEncoder extends RleEncoder<Long> {
   /** Packer for packing long value. */
   private LongPacker packer;
 
+  /** Scratch array for packing one group, reused so each group does not allocate it. */
+  private final long[] packBuffer = new long[TSFileConfig.RLE_MIN_REPEATED_NUM];
+
+  /**
+   * Values buffered until {@link #flush(ByteArrayOutputStream)}. A primitive array avoids boxing.
+   */
+  private long[] longValues = new long[TSFileConfig.RLE_MIN_REPEATED_NUM * 4];
+
+  private int longValueCount;
+
   /** Constructor of LongRleEncoder. */
   public LongRleEncoder() {
     super();
     bufferedValues = new Long[TSFileConfig.RLE_MIN_REPEATED_NUM];
     preValue = (long) 0;
-    values = new ArrayList<Long>();
+    // Kept non-null for RleEncoder.reset(); values are buffered in longValues.
+    values = new ArrayList<>();
   }
 
   @Override
   public void encode(long value, ByteArrayOutputStream out) {
-    values.add(value);
+    if (longValueCount == longValues.length) {
+      long[] grown = new long[longValues.length << 1];
+      System.arraycopy(longValues, 0, grown, 0, longValueCount);
+      longValues = grown;
+    }
+    longValues[longValueCount++] = value;
   }
 
   /**
@@ -55,18 +71,27 @@ public class LongRleEncoder extends RleEncoder<Long> {
   @Override
   public void flush(ByteArrayOutputStream out) throws IOException {
     // we get bit width after receiving all data
-    this.bitWidth = ReadWriteForEncodingUtils.getLongMaxBitWidth(values);
+    this.bitWidth = getLongMaxBitWidth(longValues, longValueCount);
     packer = new LongPacker(bitWidth);
-    for (Long value : values) {
-      encodeValue(value);
+    for (int i = 0; i < longValueCount; i++) {
+      encodeValue(longValues[i]);
     }
     super.flush(out);
+  }
+
+  private static int getLongMaxBitWidth(long[] values, int count) {
+    int max = 1;
+    for (int i = 0; i < count; i++) {
+      max = Math.max(max, Long.SIZE - Long.numberOfLeadingZeros(values[i]));
+    }
+    return max;
   }
 
   @Override
   protected void reset() {
     super.reset();
     preValue = (long) 0;
+    longValueCount = 0;
   }
 
   /**
@@ -92,15 +117,12 @@ public class LongRleEncoder extends RleEncoder<Long> {
 
   @Override
   protected void convertBuffer() {
-    byte[] bytes = new byte[bitWidth];
-    long[] tmpBuffer = new long[TSFileConfig.RLE_MIN_REPEATED_NUM];
+    byte[] bytes = packScratch(bitWidth);
     for (int i = 0; i < TSFileConfig.RLE_MIN_REPEATED_NUM; i++) {
-      tmpBuffer[i] = bufferedValues[i];
+      packBuffer[i] = bufferedValues[i];
     }
-    packer.pack8Values(tmpBuffer, 0, bytes);
-    // we'll not write bit-packing group to OutputStream immediately
-    // we buffer them in list
-    bytesBuffer.add(bytes);
+    packer.pack8Values(packBuffer, 0, bytes);
+    appendBitPackedGroup(bytes, bitWidth);
   }
 
   @Override
@@ -112,11 +134,8 @@ public class LongRleEncoder extends RleEncoder<Long> {
 
   @Override
   public long getMaxByteSize() {
-    if (values == null) {
-      return 0;
-    }
     // try to calculate max value
-    int groupNum = (values.size() / 8 + 1) / 63 + 1;
-    return (long) 8 + groupNum * 5 + values.size() * 8;
+    int groupNum = (longValueCount / 8 + 1) / 63 + 1;
+    return (long) 8 + groupNum * 5 + (long) longValueCount * 8;
   }
 }

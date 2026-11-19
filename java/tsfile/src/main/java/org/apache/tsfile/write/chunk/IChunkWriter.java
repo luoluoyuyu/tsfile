@@ -55,6 +55,12 @@ public interface IChunkWriter {
   void clearPageWriter();
 
   /**
+   * Gives the writer the expected number of pages of the next chunk. Writers may use it to grow the
+   * chunk buffer once after the first page instead of doubling it repeatedly.
+   */
+  default void setExpectedPageCount(int expectedPageCount) {}
+
+  /**
    * used for compaction to check whether the chunk is over threshold or not. Return true if there
    * is no unsealed chunk.
    */
