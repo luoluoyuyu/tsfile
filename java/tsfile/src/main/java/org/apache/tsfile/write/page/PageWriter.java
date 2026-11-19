@@ -316,6 +316,8 @@ public class PageWriter {
   public long estimateMaxMemSize() {
     return timeOut.size()
         + valueOut.size()
+        + timeEncoder.getPendingByteCount()
+        + valueEncoder.getPendingByteCount()
         + timeEncoder.getMaxByteSize()
         + valueEncoder.getMaxByteSize();
   }

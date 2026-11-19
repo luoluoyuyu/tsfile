@@ -489,7 +489,12 @@ public class ValuePageWriter {
    * @return allocated size in time, value and outputStream
    */
   public long estimateMaxMemSize() {
-    return Integer.BYTES + bitmapOut.size() + 1 + valueOut.size() + valueEncoder.getMaxByteSize();
+    return Integer.BYTES
+        + bitmapOut.size()
+        + 1
+        + valueOut.size()
+        + valueEncoder.getPendingByteCount()
+        + valueEncoder.getMaxByteSize();
   }
 
   /** reset this page */

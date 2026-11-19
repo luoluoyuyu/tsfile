@@ -191,7 +191,7 @@ public class TimePageWriter {
    * @return allocated size in time, value and outputStream
    */
   public long estimateMaxMemSize() {
-    return timeOut.size() + timeEncoder.getMaxByteSize();
+    return timeOut.size() + timeEncoder.getPendingByteCount() + timeEncoder.getMaxByteSize();
   }
 
   /** reset this page */
