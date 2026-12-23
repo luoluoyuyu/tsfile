@@ -19,13 +19,21 @@
 package org.apache.tsfile.write.page;
 
 import org.apache.tsfile.compress.ICompressor;
+import org.apache.tsfile.encoding.encoder.DeltaBinaryEncoder;
+import org.apache.tsfile.encoding.encoder.DoublePrecisionEncoderV2;
 import org.apache.tsfile.encoding.encoder.Encoder;
+import org.apache.tsfile.encoding.encoder.IntRleEncoder;
+import org.apache.tsfile.encoding.encoder.LongGorillaEncoder;
+import org.apache.tsfile.encoding.encoder.LongRleEncoder;
+import org.apache.tsfile.encoding.encoder.PlainEncoder;
+import org.apache.tsfile.encoding.encoder.SinglePrecisionEncoderV2;
 import org.apache.tsfile.encrypt.EncryptParameter;
 import org.apache.tsfile.encrypt.EncryptUtils;
 import org.apache.tsfile.enums.TSDataType;
 import org.apache.tsfile.file.metadata.statistics.Statistics;
 import org.apache.tsfile.utils.Binary;
 import org.apache.tsfile.utils.BitMap;
+import org.apache.tsfile.utils.BlockByteArrayOutputStream;
 import org.apache.tsfile.utils.PublicBAOS;
 import org.apache.tsfile.utils.ReadWriteForEncodingUtils;
 
@@ -50,7 +58,7 @@ public class ValuePageWriter {
 
   // value
   private Encoder valueEncoder;
-  private final PublicBAOS valueOut;
+  private final BlockByteArrayOutputStream valueOut;
 
   /**
    * statistic of current page. It will be reset after calling {@code
@@ -64,6 +72,23 @@ public class ValuePageWriter {
 
   private final PublicBAOS bitmapOut;
 
+  // Pack completed bitmap bytes into a long-lived scratch array so the page bitmap does not incur
+  // one PublicBAOS.write call per eight values.
+  private final byte[] bitmapBatch = new byte[1024];
+
+  private static final byte[] BIT_REVERSE = new byte[256];
+
+  static {
+    for (int i = 0; i < 256; i++) {
+      int x = i;
+      x = ((x & 0x55) << 1) | ((x >>> 1) & 0x55);
+      x = ((x & 0x33) << 2) | ((x >>> 2) & 0x33);
+      BIT_REVERSE[i] = (byte) ((x << 4) | (x >>> 4));
+    }
+  }
+
+  private int bitmapBatchSize;
+
   // Reused across the pages of a chunk so that encoding and compression do not allocate the page
   // body buffers for every page.
   private final PageBodyBuffer pageBodyBuffer = new PageBodyBuffer();
@@ -73,7 +98,7 @@ public class ValuePageWriter {
   private static final byte[] NULL_BITMAP_BATCH = new byte[1024];
 
   public ValuePageWriter(Encoder valueEncoder, ICompressor compressor, TSDataType dataType) {
-    this.valueOut = new PublicBAOS();
+    this.valueOut = new BlockByteArrayOutputStream();
     this.bitmap = 0;
     this.size = 0;
     this.bitmapOut = new PublicBAOS();
@@ -88,7 +113,7 @@ public class ValuePageWriter {
       ICompressor compressor,
       TSDataType dataType,
       EncryptParameter encryptParam) {
-    this.valueOut = new PublicBAOS();
+    this.valueOut = new BlockByteArrayOutputStream();
     this.bitmap = 0;
     this.size = 0;
     this.bitmapOut = new PublicBAOS();
@@ -177,6 +202,7 @@ public class ValuePageWriter {
     int fullByteCount = remaining / 8;
     while (fullByteCount > 0) {
       int batchSize = Math.min(fullByteCount, NULL_BITMAP_BATCH.length);
+      flushBitmapBatch();
       bitmapOut.write(NULL_BITMAP_BATCH, 0, batchSize);
       size += batchSize * 8;
       fullByteCount -= batchSize;
@@ -195,17 +221,183 @@ public class ValuePageWriter {
     }
     size++;
     if (size % 8 == 0) {
-      bitmapOut.write(bitmap);
+      writeBitmapByte(bitmap);
       bitmap = 0;
+    }
+  }
+
+  /**
+   * Appends the null bitmap for a whole boolean isNull batch. At a byte boundary this emits one
+   * byte per eight values instead of calling setBit/writeBitmapByte once per value.
+   */
+  private void appendIsNullBitmap(boolean[] isNull, int arrayOffset, int batchSize) {
+    int i = arrayOffset;
+    final int end = arrayOffset + batchSize;
+    while (i < end && (size & 7) != 0) {
+      setBit(isNull[i++]);
+    }
+    if (i < end) {
+      int sizeLocal = size;
+      int bitmapLocal = bitmap;
+      byte[] batch = bitmapBatch;
+      int batchPos = bitmapBatchSize;
+      while (i + 8 <= end) {
+        int bits =
+            (!isNull[i] ? 0x80 : 0)
+                | (!isNull[i + 1] ? 0x40 : 0)
+                | (!isNull[i + 2] ? 0x20 : 0)
+                | (!isNull[i + 3] ? 0x10 : 0)
+                | (!isNull[i + 4] ? 0x08 : 0)
+                | (!isNull[i + 5] ? 0x04 : 0)
+                | (!isNull[i + 6] ? 0x02 : 0)
+                | (!isNull[i + 7] ? 0x01 : 0);
+        batch[batchPos++] = (byte) bits;
+        sizeLocal += 8;
+        i += 8;
+        if (batchPos == batch.length) {
+          bitmapOut.write(batch, 0, batch.length);
+          batchPos = 0;
+        }
+      }
+      size = sizeLocal;
+      bitmap = (byte) bitmapLocal;
+      bitmapBatchSize = batchPos;
+    }
+    while (i < end) {
+      setBit(isNull[i++]);
+    }
+  }
+
+  /** Appends an all-not-null bitmap without scanning a boolean array or computing bits. */
+  private void appendAllNotNullBitmap(int batchSize) {
+    int remaining = batchSize;
+    while (remaining > 0 && (size & 7) != 0) {
+      setBit(false);
+      remaining--;
+    }
+    int fullBytes = remaining >>> 3;
+    if (fullBytes > 0) {
+      flushBitmapBatch();
+      byte[] batch = bitmapBatch;
+      java.util.Arrays.fill(batch, (byte) 0xFF);
+      int bytesToWrite = fullBytes;
+      while (bytesToWrite > 0) {
+        int write = Math.min(bytesToWrite, batch.length);
+        bitmapOut.write(batch, 0, write);
+        bytesToWrite -= write;
+      }
+      size += fullBytes * 8;
+      remaining -= fullBytes * 8;
+    }
+    while (remaining > 0) {
+      setBit(false);
+      remaining--;
+    }
+  }
+
+  private void appendBitmap(BitMap bitMap, int bitMapOffset, int batchSize, int arrayOffset) {
+    byte[] source = bitMap.getByteArray();
+    int sourcePos = bitMapOffset;
+    int remaining = batchSize;
+    int sizeLocal = size;
+    int bitmapLocal = bitmap;
+    byte[] batch = bitmapBatch;
+    int batchPos = bitmapBatchSize;
+
+    // Align the page bitmap to a byte boundary.
+    while (remaining > 0 && (sizeLocal & 7) != 0) {
+      int sourceByte = source[sourcePos >>> 3] & 0xFF;
+      boolean isNull = ((sourceByte >>> (sourcePos & 7)) & 1) != 0;
+      if (!isNull) {
+        bitmapLocal |= (MASK >>> (sizeLocal & 7));
+      }
+      sizeLocal++;
+      sourcePos++;
+      remaining--;
+      if ((sizeLocal & 7) == 0) {
+        batch[batchPos++] = (byte) bitmapLocal;
+        if (batchPos == batch.length) {
+          bitmapOut.write(batch, 0, batch.length);
+          batchPos = 0;
+        }
+        bitmapLocal = 0;
+      }
+    }
+
+    // Bulk eight values at a time. This works for any source bit offset.
+    while (remaining >= 8) {
+      int sourceBytePos = sourcePos >>> 3;
+      int shift = sourcePos & 7;
+      int bits = source[sourceBytePos] & 0xFF;
+      if (shift != 0) {
+        bits = (bits >>> shift) | ((source[sourceBytePos + 1] & 0xFF) << (8 - shift));
+      }
+      batch[batchPos++] = (byte) (BIT_REVERSE[bits & 0xFF] ^ 0xFF);
+      if (batchPos == batch.length) {
+        bitmapOut.write(batch, 0, batch.length);
+        batchPos = 0;
+      }
+      sourcePos += 8;
+      sizeLocal += 8;
+      remaining -= 8;
+    }
+
+    // Remaining values after the last full byte.
+    while (remaining > 0) {
+      int sourceByte = source[sourcePos >>> 3] & 0xFF;
+      boolean isNull = ((sourceByte >>> (sourcePos & 7)) & 1) != 0;
+      if (!isNull) {
+        bitmapLocal |= (MASK >>> (sizeLocal & 7));
+      }
+      sizeLocal++;
+      sourcePos++;
+      remaining--;
+      if ((sizeLocal & 7) == 0) {
+        batch[batchPos++] = (byte) bitmapLocal;
+        if (batchPos == batch.length) {
+          bitmapOut.write(batch, 0, batch.length);
+          batchPos = 0;
+        }
+        bitmapLocal = 0;
+      }
+    }
+
+    size = sizeLocal;
+    bitmap = (byte) bitmapLocal;
+    bitmapBatchSize = batchPos;
+  }
+
+  private void writeBitmapByte(byte value) {
+    bitmapBatch[bitmapBatchSize++] = value;
+    if (bitmapBatchSize == bitmapBatch.length) {
+      bitmapOut.write(bitmapBatch, 0, bitmapBatch.length);
+      bitmapBatchSize = 0;
+    }
+  }
+
+  private void flushBitmapBatch() {
+    if (bitmapBatchSize > 0) {
+      bitmapOut.write(bitmapBatch, 0, bitmapBatchSize);
+      bitmapBatchSize = 0;
     }
   }
 
   /** write time series into encoder */
   public void write(
       long[] timestamps, boolean[] values, boolean[] isNull, int batchSize, int arrayOffset) {
+    if (isNull == null) {
+      appendAllNotNullBitmap(batchSize);
+    } else {
+      appendIsNullBitmap(isNull, arrayOffset, batchSize);
+    }
+    if (valueEncoder instanceof IntRleEncoder) {
+      ((IntRleEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values, isNull, batchSize, arrayOffset, timestamps, statistics, valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      setBit(isNull[i]);
-      if (!isNull[i]) {
+      if (isNull == null || !isNull[i]) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -215,9 +407,19 @@ public class ValuePageWriter {
   /** write time series into encoder */
   public void write(
       long[] timestamps, int[] values, boolean[] isNull, int batchSize, int arrayOffset) {
+    if (isNull == null) {
+      appendAllNotNullBitmap(batchSize);
+    } else {
+      appendIsNullBitmap(isNull, arrayOffset, batchSize);
+    }
+    if (valueEncoder instanceof DeltaBinaryEncoder.IntDeltaEncoder) {
+      ((DeltaBinaryEncoder.IntDeltaEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values, isNull, batchSize, arrayOffset, timestamps, statistics, valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      setBit(isNull[i]);
-      if (!isNull[i]) {
+      if (isNull == null || !isNull[i]) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -227,9 +429,19 @@ public class ValuePageWriter {
   /** write time series into encoder */
   public void write(
       long[] timestamps, long[] values, boolean[] isNull, int batchSize, int arrayOffset) {
+    if (isNull == null) {
+      appendAllNotNullBitmap(batchSize);
+    } else {
+      appendIsNullBitmap(isNull, arrayOffset, batchSize);
+    }
+    if (valueEncoder instanceof DeltaBinaryEncoder.LongDeltaEncoder) {
+      ((DeltaBinaryEncoder.LongDeltaEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values, isNull, batchSize, arrayOffset, timestamps, statistics, valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      setBit(isNull[i]);
-      if (!isNull[i]) {
+      if (isNull == null || !isNull[i]) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -239,9 +451,19 @@ public class ValuePageWriter {
   /** write time series into encoder */
   public void write(
       long[] timestamps, float[] values, boolean[] isNull, int batchSize, int arrayOffset) {
+    if (isNull == null) {
+      appendAllNotNullBitmap(batchSize);
+    } else {
+      appendIsNullBitmap(isNull, arrayOffset, batchSize);
+    }
+    if (valueEncoder instanceof SinglePrecisionEncoderV2) {
+      ((SinglePrecisionEncoderV2) valueEncoder)
+          .encodeBatchWithStats(
+              values, isNull, batchSize, arrayOffset, timestamps, statistics, valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      setBit(isNull[i]);
-      if (!isNull[i]) {
+      if (isNull == null || !isNull[i]) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -251,9 +473,19 @@ public class ValuePageWriter {
   /** write time series into encoder */
   public void write(
       long[] timestamps, double[] values, boolean[] isNull, int batchSize, int arrayOffset) {
+    if (isNull == null) {
+      appendAllNotNullBitmap(batchSize);
+    } else {
+      appendIsNullBitmap(isNull, arrayOffset, batchSize);
+    }
+    if (valueEncoder instanceof DoublePrecisionEncoderV2) {
+      ((DoublePrecisionEncoderV2) valueEncoder)
+          .encodeBatchWithStats(
+              values, isNull, batchSize, arrayOffset, timestamps, statistics, valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      setBit(isNull[i]);
-      if (!isNull[i]) {
+      if (isNull == null || !isNull[i]) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -263,9 +495,25 @@ public class ValuePageWriter {
   /** write time series into encoder */
   public void write(
       long[] timestamps, Binary[] values, boolean[] isNull, int batchSize, int arrayOffset) {
+    if (isNull == null) {
+      appendAllNotNullBitmap(batchSize);
+    } else {
+      appendIsNullBitmap(isNull, arrayOffset, batchSize);
+    }
+    if (valueEncoder instanceof PlainEncoder) {
+      ((PlainEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              isNull,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      setBit(isNull[i]);
-      if (!isNull[i]) {
+      if (isNull == null || !isNull[i]) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -279,6 +527,20 @@ public class ValuePageWriter {
       int bitMapOffset,
       int batchSize,
       int arrayOffset) {
+    if (valueEncoder instanceof IntRleEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((IntRleEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
       boolean isNull = bitMap.isMarked(bitMapOffset + i - arrayOffset);
       setBit(isNull);
@@ -296,6 +558,34 @@ public class ValuePageWriter {
       int bitMapOffset,
       int batchSize,
       int arrayOffset) {
+    if (valueEncoder instanceof DeltaBinaryEncoder.IntDeltaEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((DeltaBinaryEncoder.IntDeltaEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
+    if (valueEncoder instanceof IntRleEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((IntRleEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
       boolean isNull = bitMap.isMarked(bitMapOffset + i - arrayOffset);
       setBit(isNull);
@@ -313,6 +603,48 @@ public class ValuePageWriter {
       int bitMapOffset,
       int batchSize,
       int arrayOffset) {
+    if (valueEncoder instanceof DeltaBinaryEncoder.LongDeltaEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((DeltaBinaryEncoder.LongDeltaEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
+    if (valueEncoder instanceof LongRleEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((LongRleEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
+    if (valueEncoder instanceof LongGorillaEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((LongGorillaEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
       boolean isNull = bitMap.isMarked(bitMapOffset + i - arrayOffset);
       setBit(isNull);
@@ -330,6 +662,20 @@ public class ValuePageWriter {
       int bitMapOffset,
       int batchSize,
       int arrayOffset) {
+    if (valueEncoder instanceof SinglePrecisionEncoderV2) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((SinglePrecisionEncoderV2) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
       boolean isNull = bitMap.isMarked(bitMapOffset + i - arrayOffset);
       setBit(isNull);
@@ -347,6 +693,20 @@ public class ValuePageWriter {
       int bitMapOffset,
       int batchSize,
       int arrayOffset) {
+    if (valueEncoder instanceof DoublePrecisionEncoderV2) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((DoublePrecisionEncoderV2) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
       boolean isNull = bitMap.isMarked(bitMapOffset + i - arrayOffset);
       setBit(isNull);
@@ -364,10 +724,23 @@ public class ValuePageWriter {
       int bitMapOffset,
       int batchSize,
       int arrayOffset) {
+    if (valueEncoder instanceof PlainEncoder) {
+      appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
+      ((PlainEncoder) valueEncoder)
+          .encodeBatchWithStats(
+              values,
+              bitMap,
+              bitMapOffset,
+              batchSize,
+              arrayOffset,
+              timestamps,
+              statistics,
+              valueOut);
+      return;
+    }
+    appendBitmap(bitMap, bitMapOffset, batchSize, arrayOffset);
     for (int i = arrayOffset; i < batchSize + arrayOffset; i++) {
-      boolean isNull = bitMap.isMarked(bitMapOffset + i - arrayOffset);
-      setBit(isNull);
-      if (!isNull) {
+      if (!bitMap.isMarked(bitMapOffset + i - arrayOffset)) {
         valueEncoder.encode(values[i], valueOut);
         statistics.update(timestamps[i], values[i]);
       }
@@ -378,8 +751,9 @@ public class ValuePageWriter {
   private void prepareEndWriteOnePage() throws IOException {
     valueEncoder.flush(valueOut);
     if (size % 8 != 0) {
-      bitmapOut.write(bitmap);
+      writeBitmapByte(bitmap);
     }
+    flushBitmapBatch();
   }
 
   /**
@@ -393,7 +767,7 @@ public class ValuePageWriter {
     ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES + bitmapOut.size() + valueOut.size());
     buffer.putInt(size);
     buffer.put(bitmapOut.getBuf(), 0, bitmapOut.size());
-    buffer.put(valueOut.getBuf(), 0, valueOut.size());
+    valueOut.copyTo(buffer);
     buffer.flip();
     return buffer;
   }
@@ -406,7 +780,7 @@ public class ValuePageWriter {
     ByteBuffer buffer = pageBodyBuffer.uncompressed(Integer.BYTES + bitmapSize + valueSize);
     buffer.putInt(size);
     buffer.put(bitmapOut.getBuf(), 0, bitmapSize);
-    buffer.put(valueOut.getBuf(), 0, valueSize);
+    valueOut.copyTo(buffer);
     buffer.flip();
     return buffer;
   }
@@ -481,6 +855,7 @@ public class ValuePageWriter {
   public long estimateMaxMemSize() {
     return Integer.BYTES
         + bitmapOut.size()
+        + bitmapBatchSize
         + 1
         + valueOut.size()
         + valueEncoder.getPendingByteCount()
@@ -490,6 +865,7 @@ public class ValuePageWriter {
   /** reset this page */
   public void reset(TSDataType dataType) {
     bitmapOut.reset();
+    bitmapBatchSize = 0;
     size = 0;
     bitmap = 0;
     valueOut.reset();

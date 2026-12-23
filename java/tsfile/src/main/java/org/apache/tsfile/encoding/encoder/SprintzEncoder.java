@@ -21,49 +21,101 @@ package org.apache.tsfile.encoding.encoder;
 
 import org.apache.tsfile.common.conf.TSFileConfig;
 import org.apache.tsfile.common.conf.TSFileDescriptor;
+import org.apache.tsfile.exception.encoding.TsFileEncodingException;
 import org.apache.tsfile.file.metadata.enums.TSEncoding;
+import org.apache.tsfile.i18n.Messages;
+import org.apache.tsfile.utils.PublicBAOS;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 
+/** Base Sprintz encoder with raw byte staging buffer and cached predictor scheme resolution. */
 public abstract class SprintzEncoder extends Encoder {
+
   protected static final Logger logger = LoggerFactory.getLogger(SprintzEncoder.class);
 
-  // Segment block size to compress:8
+  protected static final int PREDICT_DELTA = 0;
+  protected static final int PREDICT_FIRE = 1;
+  protected static final int PREDICT_UNSUPPORTED = -1;
+
   protected int Block_size = 8;
-
-  // group size maximum
   protected int groupMax = 16;
-
-  // group number
   protected int groupNum;
-
-  // the bit width used for bit-packing and rle.
   protected int bitWidth;
 
-  /** output stream to buffer {@code <bitwidth> <encoded-data>}. */
-  protected ByteArrayOutputStream byteCache;
+  /** Retained for subclass compatibility; concrete encoders stage directly into {@link #rawBuf}. */
+  protected PublicBAOS byteCache;
 
-  // select the predict method
+  protected final byte[] headerScratch = new byte[Long.BYTES];
+
   protected String predictMethod =
       TSFileDescriptor.getInstance().getConfig().getSprintzPredictScheme();
+  private String cachedPredictMethod;
+  private int cachedPredictCode = PREDICT_UNSUPPORTED;
 
   protected boolean isFirstCached = false;
-
   protected TSFileConfig config = TSFileDescriptor.getInstance().getConfig();
+
+  protected byte[] rawBuf = new byte[1280];
+  protected int rawPos;
 
   protected SprintzEncoder() {
     super(TSEncoding.SPRINTZ);
-    byteCache = new ByteArrayOutputStream();
+    byteCache = new PublicBAOS();
   }
 
   protected void reset() {
     byteCache.reset();
+    rawPos = 0;
     isFirstCached = false;
     groupNum = 0;
+  }
+
+  /** Resolves {@link #predictMethod} with a fast identity-cache hit per 8-element block. */
+  protected final int resolvePredictScheme() {
+    String method = predictMethod;
+    if (method != cachedPredictMethod) {
+      cachedPredictMethod = method;
+      if ("delta".equals(method)) {
+        cachedPredictCode = PREDICT_DELTA;
+      } else if ("fire".equals(method)) {
+        cachedPredictCode = PREDICT_FIRE;
+      } else {
+        cachedPredictCode = PREDICT_UNSUPPORTED;
+      }
+    }
+    if (cachedPredictCode == PREDICT_UNSUPPORTED) {
+      throw new TsFileEncodingException(
+          Messages.get("error.encoding.sprintz_encoder_unsupported_predict_method"));
+    }
+    return cachedPredictCode;
+  }
+
+  protected final void ensureRawCapacity(int extraBytes) {
+    int required = rawPos + extraBytes;
+    if (required > rawBuf.length) {
+      rawBuf = EncodingBitUtils.grow(rawBuf, required);
+    }
+  }
+
+  protected final void writeIntToCache(int value) {
+    EncodingBitUtils.INT_BE.set(headerScratch, 0, value);
+    byteCache.write(headerScratch, 0, Integer.BYTES);
+  }
+
+  protected final void writeLongToCache(long value) {
+    EncodingBitUtils.LONG_BE.set(headerScratch, 0, value);
+    byteCache.write(headerScratch, 0, Long.BYTES);
+  }
+
+  protected final void writeFloatToCache(float value) {
+    writeIntToCache(Float.floatToIntBits(value));
+  }
+
+  protected final void writeDoubleToCache(double value) {
+    writeLongToCache(Double.doubleToLongBits(value));
   }
 
   protected abstract void bitPack() throws IOException;

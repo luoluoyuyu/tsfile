@@ -57,9 +57,21 @@ public class Binary implements Comparable<Binary>, Serializable, Accountable {
       }
     }
 
-    // copied from StringLatin1.compareT0
     int len1 = getLength();
     int len2 = other.getLength();
+    // Fixed-length short values dominate TEXT/STRING statistics. This path avoids per-byte
+    // helper calls while preserving the unsigned lexicographic comparison exactly.
+    if (len1 == len2 && len1 <= 16) {
+      byte[] left = this.values;
+      byte[] right = other.values;
+      for (int k = 0; k < len1; k++) {
+        int diff = (left[k] & 0xff) - (right[k] & 0xff);
+        if (diff != 0) {
+          return diff;
+        }
+      }
+      return 0;
+    }
     int lim = Math.min(len1, len2);
     for (int k = 0; k < lim; k++) {
       if (this.values[k] != other.values[k]) {

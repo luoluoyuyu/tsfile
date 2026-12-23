@@ -79,10 +79,12 @@ public class StringStatistics extends Statistics<Binary> {
   }
 
   private void updateStats(Binary minValue, Binary maxValue, Binary lastValue) {
-    if (this.minValue.compareTo(minValue) > 0) {
+    Binary currentMin = this.minValue;
+    if (currentMin.compareTo(minValue) > 0) {
       this.minValue = minValue;
     }
-    if (this.maxValue.compareTo(maxValue) < 0) {
+    Binary currentMax = this.maxValue;
+    if (currentMax.compareTo(maxValue) < 0) {
       this.maxValue = maxValue;
     }
     this.lastValue = lastValue;

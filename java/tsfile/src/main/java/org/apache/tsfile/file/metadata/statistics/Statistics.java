@@ -259,8 +259,56 @@ public abstract class Statistics<T extends Serializable> {
   }
 
   public void update(long time, Binary value) {
-    update(time);
+    if (time < startTime) {
+      startTime = time;
+    }
+    if (time > endTime) {
+      endTime = time;
+    }
+    count++;
     updateStats(value);
+  }
+
+  /** Updates value statistics without changing the time range. Used by batch paths. */
+  public void updateValue(boolean value) {
+    updateStats(value);
+  }
+
+  public void updateValue(int value) {
+    updateStats(value);
+  }
+
+  public void updateValue(long value) {
+    updateStats(value);
+  }
+
+  public void updateValue(float value) {
+    updateStats(value);
+  }
+
+  public void updateValue(double value) {
+    updateStats(value);
+  }
+
+  public void updateValue(Binary value) {
+    updateStats(value);
+  }
+
+  /**
+   * Updates only the time range/count of an already ordered batch. Callers must ensure all rows in
+   * the range are non-null and ordered.
+   */
+  public void updateTimeRange(long startTime, long endTime, int batchSize) {
+    if (batchSize <= 0) {
+      return;
+    }
+    if (startTime < this.startTime) {
+      this.startTime = startTime;
+    }
+    if (endTime > this.endTime) {
+      this.endTime = endTime;
+    }
+    count += batchSize;
   }
 
   public void update(long time) {
